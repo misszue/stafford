@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Amazon Trek: Debug & Sound Edition</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+
+    <style>
+        body { margin: 0; font-family: sans-serif; background: #1a3316; color: white; overflow: hidden; text-align: center; }
+        #game-container { 
+            position: relative; width: 100vw; height: 100vh; 
+            background: linear-gradient(rgba(0,0,0,0.6), rgba(0,0,0,0.6)), url('https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1920&q=80');
+            background-size: cover; display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        /* Larger video for debugging */
+        #video-wrapper { position: absolute; bottom: 20px; right: 20px; width: 320px; height: 240px; border: 4px solid #fff; border-radius: 10px; overflow: hidden; }
+        canvas { position: absolute; top: 0; left: 0; transform: scaleX(-1); }
+        video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); opacity: 0.8; }
+        
+        #question-card { background: rgba(255, 255, 255, 0.95); color: #222; padding: 40px; border-radius: 30px; width: 70%; box-shadow: 0 20px 50px rgba(0,0,0,0.5); }
+        .indicator { position: absolute; top: 50%; padding: 20px; font-size: 2rem; border-radius: 15px; background: rgba(0,0,0,0.5); transition: 0.3s; }
+        #left-box { left: 40px; } #right-box { right: 40px; }
+        .active-true { background: #2ecc71 !important; transform: scale(1.2); }
+        .active-false { background: #e74c3c !important; transform: scale(1.2); }
+        #debug-info { position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.7); padding: 10px; font-size: 12px; text-align: left; border-radius: 5px; }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <div id="debug-info">Tilt Value: <span id="tilt-val">0</span><br>Status: Initializing...</div>
+    <div id="score" style="position:absolute; top:20px; left:20px; font-size:24px;">Score: 0</div>
+
+    <div id="question-card">
+        <h1 id="question-text">Loading Expedition...</h1>
+        <p id="instruction">Please wait for the camera to track your face.</p>
+    </div>
+
+    <div id="left-box" class="indicator">⬅️ TRUE</div>
+    <div id="right-box" class="indicator">FALSE ➡️</div>
+
+    <div id="video-wrapper">
+        <video id="input_video"></video>
+        <canvas id="output_canvas" width="320" height="240"></canvas>
+    </div>
+</div>
+
+<script>
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const tiltDisplay = document.getElementById('tilt-val');
+    
+    let score = 0;
+    let currentQ = 0;
+    let canAnswer = false;
+
+    const questions = [
+        { q: "Ed Stafford is from the UK.", a: true },
+        { q: "The Amazon river is 4,000 miles long.", a: true },
+        { q: "Cho is a forester from Peru.", a: true },
+        { q: "They reached the Atlantic in 86 days.", a: false },
+        { q: "Stafford used a laptop to blog his journey.", a: true },
+        { q: "They were chased by isolated communities with knives and guns.", a: true },
+        { q: "The expedition's goal was to make people aware of rainforest destruction.", a: true }
+    ];
+
+    // Audio Logic: Clapping Sound
+    function playClap() {
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        // Simple synthesized clap using noise and a filter
+        const bufferSize = audioCtx.sampleRate * 0.5;
+        const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) { data[i] = Math.random() * 2 - 1; }
+
+        const noise = audioCtx.createBufferSource();
+        noise.buffer = buffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 1000;
+        const gain = audioCtx.createGain();
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
+
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(audioCtx.destination);
+        noise.start();
+        
+        // Voice "Well done!"
+        const msg = new SpeechSynthesisUtterance("Well done!");
+        window.speechSynthesis.speak(msg);
+    }
+
+    function onResults(results) {
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+        canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+        
+        if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+            const landmarks = results.multiFaceLandmarks[0];
+            
+            // Draw the dots so you can see if it's tracking
+            drawConnectors(canvasCtx, landmarks, FACEMESH_TESSELATION, {color: '#C0C0C070', lineWidth: 1});
+            
+            // Math: Compare Y position of left eye (idx 33) and right eye (idx 263)
+            const leftEye = landmarks[33];
+            const rightEye = landmarks[263];
+            const tilt = (leftEye.y - rightEye.y).toFixed(3);
+            tiltDisplay.innerText = tilt;
+
+            if (canAnswer) {
+                // TIGHTENED SENSITIVITY: 0.03 is usually very responsive
+                if (tilt > 0.035) {
+                    highlight('left');
+                    checkAnswer(true);
+                } else if (tilt < -0.035) {
+                    highlight('right');
+                    checkAnswer(false);
+                } else {
+                    resetHighlights();
+                }
+            }
+        }
+        canvasCtx.restore();
+    }
+
+    function highlight(side) {
+        document.getElementById('left-box').classList.toggle('active-true', side === 'left');
+        document.getElementById('right-box').classList.toggle('active-false', side === 'right');
+    }
+
+    function resetHighlights() {
+        document.getElementById('left-box').classList.remove('active-true');
+        document.getElementById('right-box').classList.remove('active-false');
+    }
+
+    function checkAnswer(choice) {
+        canAnswer = false;
+        const correct = questions[currentQ].a;
+        const card = document.getElementById('question-card');
+
+        if (choice === correct) {
+            score++;
+            document.getElementById('score').innerText = "Score: " + score;
+            card.style.background = "#d4edda";
+            playClap(); // 🎉 CLAP SOUND
+        } else {
+            card.style.background = "#f8d7da";
+        }
+
+        setTimeout(() => {
+            currentQ++;
+            nextQuestion();
+        }, 2000);
+    }
+
+    function nextQuestion() {
+        const card = document.getElementById('question-card');
+        card.style.background = "rgba(255,255,255,0.95)";
+        if (currentQ < questions.length) {
+            document.getElementById('question-text').innerText = questions[currentQ].q;
+            document.getElementById('instruction').innerText = "Tilt your head to answer!";
+            canAnswer = true;
+        } else {
+            document.getElementById('question-text').innerText = "Expedition Over!";
+            document.getElementById('instruction').innerText = `Final Score: ${score}/${questions.length}`;
+        }
+    }
+
+    const faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+    faceMesh.setOptions({maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5});
+    faceMesh.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => { await faceMesh.send({image: videoElement}); },
+        width: 320, height: 240
+    });
+    camera.start().then(() => {
+        document.getElementById('debug-info').insertAdjacentHTML('beforeend', '<br>Camera: OK');
+        nextQuestion();
+    });
+</script>
+</body>
+</html>
